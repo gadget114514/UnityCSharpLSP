@@ -27,6 +27,8 @@ OPTIONS:
   --workspace <path>      Unity project root directory for --mcp (default: nearest ancestor with Assets/ or ProjectSettings/, else CWD).
   --settings <json>       Initial JSON settings for workspace/didChangeConfiguration in --mcp mode.
   --timeout <sec>         Per-call LSP timeout in seconds for --mcp mode (<= 0 disables; default 120).
+  --mcp-tool-mode <m>     MCP tool mode: full (default, 40 tools) or grouped (3 tools: lsp_read, lsp_edit,
+                          lsp_command; fewer initialization tokens).
   --editor-path <path>    Explicit path to the Unity Editor installation (optional; auto-detected if omitted).
   --print-config          Print LLM agent LSP configuration snippet (or mcpServers JSON with --mcp) to stdout and exit.
   --asset-daemon          Run as a persistent Unity asset data daemon over Named Pipe.
@@ -46,11 +48,14 @@ LLM / AI AGENT INTEGRATION (OpenCode, Claude Code, Cursor, etc.):
     { ""lsp"": { ""unity-csharp-2nek"": { ""command"": [""<path/to/UnityCSharpLSP.Server.exe>"", ""--stdio""], ""extensions"": ["".cs"", "".prefab"", "".unity"", "".asset"", "".mat""] } } }
   To register as an MCP server (Claude Code, etc.), run `UnityCSharpLSP.Server --print-config --mcp`
   and merge the emitted `mcpServers` JSON snippet into your MCP configuration.
+  Add `--mcp-tool-mode grouped` to cut initialization tokens (exposes 3 tools: lsp_read, lsp_edit, lsp_command).
   Replace <path/to/UnityCSharpLSP.Server.exe> with the actual binary path (or just the exe name if on PATH).
 
 MCP MODE (--mcp) RULES FOR LLM AGENTS:
   - Tools mirror LSP methods 1:1: tool name = LSP method with '/' replaced by '_'
     (textDocument/definition -> textDocument_definition, workspace/executeCommand -> workspace_executeCommand).
+  - Grouped mode (`--mcp-tool-mode grouped`): exposes only lsp_read, lsp_edit, and lsp_command (3 tools);
+    call with {""method"": ""<tool_name>"", ""params"": <params_object>} (params optional, defaults to {}).
   - Tool arguments are the LSP params object unchanged; the result is the LSP result JSON unchanged
     (null means ""nothing found"", not an error). LSP errors come back as isError: true with {code, message}.
   - Positions are LSP positions: 0-based line and 0-based UTF-16 character. Subtract 1 from editor line/column.
@@ -112,6 +117,11 @@ NOTES:
             description: "Per-call LSP timeout in seconds for --mcp mode (<= 0 disables timeout)",
             getDefaultValue: () => 120);
 
+        var mcpToolModeOption = new Option<string>(
+            name: "--mcp-tool-mode",
+            description: "MCP tool exposure mode for --mcp: full (default, 40 tools) or grouped (3 tools: lsp_read, lsp_edit, lsp_command)",
+            getDefaultValue: () => "full");
+
         var editorPathOption = new Option<string?>(
             name: "--editor-path",
             description: "Explicit path to the Unity Editor installation (optional; auto-detected if omitted)");
@@ -139,6 +149,7 @@ NOTES:
         rootCommand.AddOption(workspaceOption);
         rootCommand.AddOption(settingsOption);
         rootCommand.AddOption(timeoutOption);
+        rootCommand.AddOption(mcpToolModeOption);
         rootCommand.AddOption(editorPathOption);
         rootCommand.AddOption(printConfigOption);
         rootCommand.AddOption(assetDaemonOption);
@@ -153,11 +164,18 @@ NOTES:
             var workspace = parse.GetValueForOption(workspaceOption);
             var settingsJson = parse.GetValueForOption(settingsOption);
             var timeoutSeconds = parse.GetValueForOption(timeoutOption);
+            var mcpToolModeArg = parse.GetValueForOption(mcpToolModeOption);
             var editorPath = parse.GetValueForOption(editorPathOption);
             var printConfig = parse.GetValueForOption(printConfigOption);
             var assetDaemon = parse.GetValueForOption(assetDaemonOption);
             var projectRoot = parse.GetValueForOption(projectRootOption);
             var daemonIdleMinutes = parse.GetValueForOption(daemonIdleMinutesOption);
+
+            if (!TryParseToolMode(mcpToolModeArg ?? "full", out var toolMode))
+            {
+                context.ExitCode = 1;
+                return;
+            }
 
             if (printConfig)
             {
@@ -176,6 +194,12 @@ NOTES:
                     {
                         mcpArgs.Add("--timeout");
                         mcpArgs.Add(timeoutSeconds.ToString());
+                    }
+
+                    if (toolMode == McpToolMode.Grouped)
+                    {
+                        mcpArgs.Add("--mcp-tool-mode");
+                        mcpArgs.Add("grouped");
                     }
 
                     var snippet = new JObject
@@ -280,7 +304,7 @@ $$"""
                 Console.CancelKeyPress += cancelHandler;
                 try
                 {
-                    await McpBridgeServer.RunStdioAsync(resolvedWorkspace, initialSettings, callTimeout, cts.Token)
+                    await McpBridgeServer.RunStdioAsync(resolvedWorkspace, initialSettings, callTimeout, cts.Token, toolMode)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -312,5 +336,22 @@ $$"""
         });
 
         return await rootCommand.InvokeAsync(args).ConfigureAwait(false);
+    }
+
+    private static bool TryParseToolMode(string value, out McpToolMode mode)
+    {
+        switch (value)
+        {
+            case "full":
+                mode = McpToolMode.Full;
+                return true;
+            case "grouped":
+                mode = McpToolMode.Grouped;
+                return true;
+            default:
+                Console.Error.WriteLine($"UnityCSharpLSP.Server: invalid --mcp-tool-mode '{value}' (full or grouped expected).");
+                mode = McpToolMode.Full;
+                return false;
+        }
     }
 }

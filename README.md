@@ -80,7 +80,7 @@ UnityCSharpLSP.Server --asset-daemon --project-root D:/MyUnityProject
 UnityCSharpLSP.Server --stdio --editor-path "C:/Program Files/Unity/Hub/Editor/2022.3.x/Editor"
 ```
 
-Options: `--stdio`, `--mcp`, `--workspace <path>`, `--settings <json>`, `--timeout <sec>`, `--editor-path <path>`, `--print-config`, `--asset-daemon`, `--project-root <path>`, `--daemon-idle-minutes <n>` (0/negative disables; default 30).
+Options: `--stdio`, `--mcp`, `--workspace <path>`, `--settings <json>`, `--timeout <sec>`, `--mcp-tool-mode <full|grouped>`, `--editor-path <path>`, `--print-config`, `--asset-daemon`, `--project-root <path>`, `--daemon-idle-minutes <n>` (0/negative disables; default 30).
 
 Notes: stdout is reserved for LSP or MCP JSON-RPC (diagnostics go to stderr); multi-root workspaces supported; asset daemon auto-spawned by the LSP server when needed. Exit code 0 on success.
 
@@ -369,7 +369,7 @@ Example output:
 - **Workspace detection**: If `--workspace` is omitted, the nearest ancestor of the current directory containing `Assets/` or `ProjectSettings/` is used (falling back to CWD).
 - **Positions & URIs**: All LSP positions are **0-based (UTF-16)** (`line`, `character`). `textDocument.uri` accepts `file:///...` URIs, absolute paths, or workspace-relative paths.
 - **Document sync & reset**: Files are opened (`didOpen`) on first access and re-synced (`didChange`) automatically when disk `mtime` or size changes. Use `lsp_reset` to close all tracked documents and reload the workspace, or `lsp_diagnostics_cached` to read cached `textDocument/publishDiagnostics`.
-- **Options**: `--settings <json>` sets initial `workspace/didChangeConfiguration` values; `--timeout <sec>` sets the per-call LSP timeout (default `120`, `<= 0` disables).
+- **Options**: `--settings <json>` sets initial `workspace/didChangeConfiguration` values; `--timeout <sec>` sets the per-call LSP timeout (default `120`, `<= 0` disables); `--mcp-tool-mode <full|grouped>` selects tool exposure (`full` exposes all 40 1:1 tools by default; `grouped` exposes 3 tools — `lsp_read`, `lsp_edit`, `lsp_command` — to cut initialization tokens, called with `{"method":"<tool_name>","params":{...}}`). Add `--mcp-tool-mode grouped` to `--print-config --mcp` to include it in the generated `args`.
 
 ---
 
@@ -384,6 +384,7 @@ Options:
   --workspace <workspace>        Unity project root directory for --mcp (defaults to nearest ancestor with Assets/ or ProjectSettings/, else CWD)
   --settings <settings>          Initial JSON settings passed to workspace/didChangeConfiguration in --mcp mode
   --timeout <timeout>            Per-call LSP timeout in seconds for --mcp mode (<= 0 disables timeout) [default: 120]
+  --mcp-tool-mode <mode>         MCP tool exposure mode for --mcp: full (default, 40 tools) or grouped (3 tools) [default: full]
   --editor-path <editor-path>    Explicit path to the Unity Editor installation (optional)
   --print-config                 Print LLM agent LSP configuration snippet (or mcpServers JSON with --mcp) to stdout and exit
   --asset-daemon                 Run as a persistent Unity asset data daemon over Named Pipe [default: False]
@@ -427,6 +428,7 @@ A complete list of the features and operations currently supported by UnityCShar
 | `--workspace <path>` | Target Unity project root for `--mcp` (defaults to nearest ancestor with `Assets/` or `ProjectSettings/`, else CWD) |
 | `--settings <json>` | Initial JSON settings for `workspace/didChangeConfiguration` in `--mcp` mode |
 | `--timeout <sec>` | Per-call LSP timeout in seconds for `--mcp` (`120` by default, `<= 0` disables) |
+| `--mcp-tool-mode <full\|grouped>` | MCP tool exposure mode: `full` (40 tools, default) or `grouped` (3 tools: `lsp_read`, `lsp_edit`, `lsp_command`) |
 | `--editor-path <path>` | Explicitly specifies the Unity Editor installation (auto-detected when omitted) |
 | `--print-config` | Prints an `opencode.json` configuration snippet (or `mcpServers` JSON when combined with `--mcp`) and exits |
 | `--asset-daemon` | Starts as a per-project persistent Unity Asset Data Daemon over Named Pipe |
@@ -588,6 +590,10 @@ Sync mode: `TextDocumentSyncKind.Incremental`, position encoding: `utf-16`
 ---
 
 ## 📝 Release Notes
+
+### v0.5.2
+
+- **📦 Grouped MCP tool mode (`--mcp-tool-mode grouped`)**: reduces MCP initialization token usage by exposing 3 grouped tools (`lsp_read`, `lsp_edit`, `lsp_command`) instead of 40 individual tools, while keeping `full` (40 tools) as the default. Each grouped tool accepts `{"method":"<tool_name>","params":{...}}` (`params` optional, defaulting to `{}`) and dispatches through the same document sync, URI normalization, and LSP bridge pipeline. `--print-config --mcp --mcp-tool-mode grouped` includes the flag in the generated `mcpServers` snippet.
 
 ### v0.5.1
 

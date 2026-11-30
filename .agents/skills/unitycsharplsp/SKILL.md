@@ -80,7 +80,10 @@ UnityCSharpLSP.exe --print-config --mcp --workspace D:/MyUnityProject
 
 Options: `--workspace <path>` (default: nearest ancestor of CWD with `Assets/` or
 `ProjectSettings/`), `--settings <json>` (initial `workspace/didChangeConfiguration`
-settings, e.g. `{"propagateRenamesToAssets":true}`), `--timeout <sec>` (per call, default 120).
+settings, e.g. `{"propagateRenamesToAssets":true}`), `--timeout <sec>` (per call, default 120),
+`--mcp-tool-mode <full|grouped>` (`full` exposes all 40 tools by default; `grouped` exposes 3 tools —
+`lsp_read`, `lsp_edit`, `lsp_command` — to save initialization tokens, and is included in
+`--print-config --mcp` output when set).
 
 ### Rules for calling the tools
 
@@ -115,6 +118,7 @@ settings, e.g. `{"propagateRenamesToAssets":true}`), `--timeout <sec>` (per call
    `unity_guid_definition` `{"guid":"<32 hex>"}` tells you what a `guid: ...` line points to.
 9. **Not exposed:** semantic tokens, folding/selection ranges, linked editing, inline
    values, on-type formatting, `codeLens/resolve` (display-only features).
+10. **Grouped mode (`--mcp-tool-mode grouped`):** exposes only `lsp_read` (29 read-only tools including `unity_guid_references`, `unity_guid_definition`, `lsp_diagnostics_cached`), `lsp_edit` (8 edit-proposal tools), and `lsp_command` (3 command/config/reset tools). Call any of them with `{"method": "<tool_name>", "params": <params_object>}` (`params` may be omitted for empty `{}` such as `lsp_reset`).
 
 ### Typical calls
 

@@ -12,6 +12,27 @@ public enum McpBridgeToolKind
     LspNotification,
     Reset,
     CachedDiagnostics,
+    Grouped,
+}
+
+/// <summary>
+/// Controls how MCP tools are exposed to clients.
+/// <see cref="Full"/> exposes all 40 1:1 tools (default); <see cref="Grouped"/> exposes 3 grouped tools.
+/// </summary>
+public enum McpToolMode
+{
+    Full,
+    Grouped,
+}
+
+/// <summary>
+/// Tool group when <see cref="McpToolMode.Grouped"/> is active.
+/// </summary>
+public enum McpToolGroup
+{
+    Read,
+    Edit,
+    Command,
 }
 
 public sealed record LspToolDefinition(
@@ -45,6 +66,31 @@ public static class LspToolTable
     private static readonly string[] TextDocOnlyRequired = { "textDocument" };
     private static readonly string[] ItemRequired = { "item" };
     private static readonly string[] FilesRequired = { "files" };
+
+    public const string GroupReadName = "lsp_read";
+    public const string GroupEditName = "lsp_edit";
+    public const string GroupCommandName = "lsp_command";
+
+    // Explicit sets: in UnityCSharpLSP the 8 edit-proposal tools also carry ReadOnly: true
+    // because they return edits without writing to disk, so GroupOf must NOT infer from ReadOnly.
+    private static readonly HashSet<string> EditMethodNames = new(StringComparer.Ordinal)
+    {
+        "textDocument_rename",
+        "textDocument_codeAction",
+        "codeAction_resolve",
+        "textDocument_formatting",
+        "textDocument_rangeFormatting",
+        "workspace_willRenameFiles",
+        "workspace_willCreateFiles",
+        "workspace_willDeleteFiles",
+    };
+
+    private static readonly HashSet<string> CommandMethodNames = new(StringComparer.Ordinal)
+    {
+        "workspace_executeCommand",
+        "workspace_didChangeConfiguration",
+        "lsp_reset",
+    };
 
     public static IReadOnlyList<LspToolDefinition> All { get; } = new LspToolDefinition[]
     {
@@ -431,5 +477,108 @@ public static class LspToolTable
               }
             }
             """;
+    }
+
+    public static IReadOnlyList<LspToolDefinition> GroupedAll { get; } = BuildGroupedTools();
+
+    private static readonly IReadOnlyDictionary<string, LspToolDefinition> ToolsByName =
+        All.ToDictionary(t => t.Name, StringComparer.Ordinal);
+
+    public static LspToolDefinition? FindTool(string name) =>
+        ToolsByName.TryGetValue(name, out var tool) ? tool : null;
+
+    public static McpToolGroup GroupOf(LspToolDefinition tool)
+    {
+        if (tool.Kind == McpBridgeToolKind.Grouped)
+        {
+            return tool.Name switch
+            {
+                GroupReadName => McpToolGroup.Read,
+                GroupEditName => McpToolGroup.Edit,
+                GroupCommandName => McpToolGroup.Command,
+                _ => throw new ArgumentOutOfRangeException(nameof(tool), tool.Name, "Unknown grouped tool."),
+            };
+        }
+
+        if (CommandMethodNames.Contains(tool.Name))
+        {
+            return McpToolGroup.Command;
+        }
+
+        if (EditMethodNames.Contains(tool.Name))
+        {
+            return McpToolGroup.Edit;
+        }
+
+        return McpToolGroup.Read;
+    }
+
+    private static string[] GroupMethodNames(McpToolGroup group) =>
+        All.Where(t => GroupOf(t) == group).Select(t => t.Name).ToArray();
+
+    private static LspToolDefinition[] BuildGroupedTools() =>
+    [
+        new(
+            Name: GroupReadName,
+            LspMethod: null,
+            ParamsType: null,
+            ReadOnly: true,
+            Description:
+                "Read-only Unity C# LSP operations. Set method to one of the enum values and params to that method's LSP params object. " +
+                "Positions are 0-based (line, UTF-16 character); textDocument.uri accepts a file:/// URI, an absolute path, or a workspace-relative path. " +
+                "To find which scenes/prefabs/assets use a script or asset, call method unity_guid_references with params {\"asset\":\"Assets/Scripts/Player.cs\"}; " +
+                "to resolve a 'guid: ...' in YAML, call unity_guid_definition with {\"guid\":\"<32 hex>\"} or {\"asset\":\"...\"}. " +
+                "lsp_diagnostics_cached takes an optional {\"uri\":\"...\"} and returns cached publishDiagnostics.",
+            Kind: McpBridgeToolKind.Grouped,
+            SchemaOverrideJson: GroupedSchemaJson(McpToolGroup.Read)),
+        new(
+            Name: GroupEditName,
+            LspMethod: null,
+            ParamsType: null,
+            ReadOnly: false,
+            Description:
+                "Edit-suggestion LSP operations. Set method to one of the enum values and params to that method's LSP params object. " +
+                "These return WorkspaceEdit / TextEdit[] only and do NOT modify files. Apply the edits with your own file-edit tool, " +
+                "then call lsp_command with method lsp_reset.",
+            Kind: McpBridgeToolKind.Grouped,
+            SchemaOverrideJson: GroupedSchemaJson(McpToolGroup.Edit)),
+        new(
+            Name: GroupCommandName,
+            LspMethod: null,
+            ParamsType: null,
+            ReadOnly: false,
+            Description:
+                "Commands and notifications. Set method to one of the enum values and params to that method's params object. " +
+                "workspace_executeCommand takes {\"command\":\"unitycsharp.reloadWorkspace\", \"arguments\":[]}; commands: reloadWorkspace, " +
+                "showWorkspaceInfo, getSceneOrPrefabHierarchy, findSymbolUsagesInAssets, findGuidReferences, listReferencedGuids, assetServerStatus. " +
+                "lsp_reset takes {} (closes all documents and reloads the workspace). " +
+                "workspace_didChangeConfiguration takes {\"settings\":{}}.",
+            Kind: McpBridgeToolKind.Grouped,
+            SchemaOverrideJson: GroupedSchemaJson(McpToolGroup.Command)),
+    ];
+
+    private static string GroupedSchemaJson(McpToolGroup group)
+    {
+        var methodEnum = new JsonArray(GroupMethodNames(group).Select(m => (JsonNode?)JsonValue.Create(m)).ToArray());
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["method"] = new JsonObject
+                {
+                    ["type"] = "string",
+                    ["enum"] = methodEnum,
+                    ["description"] = "LSP method to call; must be one of this tool's enum values.",
+                },
+                ["params"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["description"] = "The params object for the selected method.",
+                },
+            },
+            ["required"] = new JsonArray("method", "params"),
+        };
+        return schema.ToJsonString();
     }
 }

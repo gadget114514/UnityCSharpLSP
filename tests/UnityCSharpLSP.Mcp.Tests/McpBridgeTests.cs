@@ -32,9 +32,13 @@ public sealed class McpBridgeTests
     }
 
     private static async Task<(McpBridgeServer Bridge, McpClient Client, Task ServerTask, Stream C2S, Stream S2C)>
-        CreateMcpPairAsync(string workspaceRoot, JToken? initialSettings = null, TimeSpan? timeout = null)
+        CreateMcpPairAsync(
+            string workspaceRoot,
+            JToken? initialSettings = null,
+            TimeSpan? timeout = null,
+            McpToolMode toolMode = McpToolMode.Full)
     {
-        var bridge = new McpBridgeServer(workspaceRoot, timeout ?? TimeSpan.FromSeconds(60), TextWriter.Null);
+        var bridge = new McpBridgeServer(workspaceRoot, timeout ?? TimeSpan.FromSeconds(60), TextWriter.Null, toolMode);
         await bridge.InitializeLspAsync(initialSettings);
 
         var (clientStream, serverStream) = FullDuplexStream.CreatePair();
@@ -572,6 +576,240 @@ public sealed class McpBridgeTests
         finally
         {
             Directory.Delete(tempNoUnity, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GroupedMode_ToolsList_ExposesThreeGroupsCoveringAllFortyMethods()
+    {
+        var dummyPath = GetDummyProjectPath();
+        var (bridge, client, serverTask, cs, ss) = await CreateMcpPairAsync(dummyPath, toolMode: McpToolMode.Grouped);
+        try
+        {
+            var tools = await client.ListToolsAsync();
+            Assert.Equal(3, tools.Count);
+
+            var byName = tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+            Assert.True(byName.ContainsKey(LspToolTable.GroupReadName));
+            Assert.True(byName.ContainsKey(LspToolTable.GroupEditName));
+            Assert.True(byName.ContainsKey(LspToolTable.GroupCommandName));
+
+            string[] ExtractMethods(McpClientTool tool)
+            {
+                var schema = tool.JsonSchema;
+                Assert.Equal(JsonValueKind.Object, schema.ValueKind);
+                Assert.Equal("object", schema.GetProperty("type").GetString());
+
+                var props = schema.GetProperty("properties");
+                var methodProp = props.GetProperty("method");
+                Assert.Equal("string", methodProp.GetProperty("type").GetString());
+                Assert.Equal("object", props.GetProperty("params").GetProperty("type").GetString());
+
+                var required = schema.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToArray();
+                Assert.Equal(new[] { "method", "params" }, required);
+
+                return methodProp.GetProperty("enum").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            }
+
+            var readMethods = ExtractMethods(byName[LspToolTable.GroupReadName]);
+            var editMethods = ExtractMethods(byName[LspToolTable.GroupEditName]);
+            var commandMethods = ExtractMethods(byName[LspToolTable.GroupCommandName]);
+
+            Assert.Equal(29, readMethods.Length);
+            Assert.Equal(8, editMethods.Length);
+            Assert.Equal(3, commandMethods.Length);
+            Assert.Contains("unity_guid_definition", readMethods);
+            Assert.Contains("unity_guid_references", readMethods);
+            Assert.Contains("lsp_diagnostics_cached", readMethods);
+
+            var combined = readMethods.Concat(editMethods).Concat(commandMethods).ToArray();
+            Assert.Equal(LspToolTable.All.Count, combined.Length);
+            Assert.Equal(40, combined.Distinct(StringComparer.Ordinal).Count());
+            Assert.Equal(
+                LspToolTable.All.Select(t => t.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray(),
+                combined.OrderBy(n => n, StringComparer.Ordinal).ToArray());
+
+            Assert.True(byName[LspToolTable.GroupReadName].ProtocolTool.Annotations?.ReadOnlyHint);
+            Assert.False(byName[LspToolTable.GroupEditName].ProtocolTool.Annotations?.ReadOnlyHint);
+            Assert.False(byName[LspToolTable.GroupCommandName].ProtocolTool.Annotations?.ReadOnlyHint);
+        }
+        finally
+        {
+            await DisposeMcpPairAsync(bridge, client, serverTask, cs, ss);
+        }
+    }
+
+    [Fact]
+    public async Task GroupedMode_Initialize_UsesShortGroupedInstructions()
+    {
+        var dummyPath = GetDummyProjectPath();
+        var (bridge, client, serverTask, cs, ss) = await CreateMcpPairAsync(dummyPath, toolMode: McpToolMode.Grouped);
+        try
+        {
+            var instructions = client.ServerInstructions;
+            Assert.NotNull(instructions);
+            Assert.Contains("lsp_read", instructions);
+            Assert.Contains("lsp_edit", instructions);
+            Assert.Contains("lsp_command", instructions);
+            Assert.Contains("lsp_reset", instructions);
+            Assert.Contains("0-based", instructions);
+            Assert.Contains("unity_guid_references", instructions);
+            Assert.Contains("unity_guid_definition", instructions);
+        }
+        finally
+        {
+            await DisposeMcpPairAsync(bridge, client, serverTask, cs, ss);
+        }
+    }
+
+    [Fact]
+    public async Task GroupedMode_DispatchesReadEditAndCommandTools()
+    {
+        var dummyPath = GetDummyProjectPath();
+        var playerControllerPath = Path.Combine(dummyPath, "Assets", "Scripts", "PlayerController.cs");
+        var playerControllerUri = new Uri(playerControllerPath).AbsoluteUri;
+        var gameConfigPath = Path.Combine(dummyPath, "Assets", "Scripts", "Data", "GameConfig.cs");
+        var gameConfigUri = new Uri(gameConfigPath).AbsoluteUri;
+
+        var (bridge, client, serverTask, cs, ss) = await CreateMcpPairAsync(dummyPath, toolMode: McpToolMode.Grouped);
+        try
+        {
+            // Read: textDocument_definition
+            var defResult = await client.CallToolAsync(
+                LspToolTable.GroupReadName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "textDocument_definition",
+                    ["params"] = new Dictionary<string, object?>
+                    {
+                        ["textDocument"] = new Dictionary<string, object?> { ["uri"] = playerControllerUri },
+                        ["position"] = new Dictionary<string, object?> { ["line"] = 7, ["character"] = 35 },
+                    },
+                });
+            Assert.False(defResult.IsError ?? false);
+            var defText = GetTextContent(defResult);
+            Assert.Contains("GameConfig.cs", defText);
+            Assert.Equal(1, bridge.SyncTracker.OpenDocumentCount);
+
+            // Edit: textDocument_rename (returns WorkspaceEdit without modifying disk)
+            var originalConfig = await File.ReadAllTextAsync(gameConfigPath);
+            var renameResult = await client.CallToolAsync(
+                LspToolTable.GroupEditName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "textDocument_rename",
+                    ["params"] = new Dictionary<string, object?>
+                    {
+                        ["textDocument"] = new Dictionary<string, object?> { ["uri"] = gameConfigUri },
+                        ["position"] = new Dictionary<string, object?> { ["line"] = 10, ["character"] = 22 },
+                        ["newName"] = "RenamedField",
+                    },
+                });
+            Assert.False(renameResult.IsError ?? false);
+            var renameText = GetTextContent(renameResult);
+            Assert.Contains("RenamedField", renameText);
+            Assert.Equal(originalConfig, await File.ReadAllTextAsync(gameConfigPath));
+
+            // Command: lsp_reset with omitted params
+            var resetResult = await client.CallToolAsync(
+                LspToolTable.GroupCommandName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "lsp_reset",
+                });
+            Assert.False(resetResult.IsError ?? false);
+            var resetObj = JObject.Parse(GetTextContent(resetResult));
+            Assert.True(resetObj["reloaded"]?.Value<bool>());
+            Assert.Equal(0, bridge.SyncTracker.OpenDocumentCount);
+        }
+        finally
+        {
+            await DisposeMcpPairAsync(bridge, client, serverTask, cs, ss);
+        }
+    }
+
+    [Fact]
+    public async Task GroupedMode_InvalidMethodOrParams_ReturnsToolError32602()
+    {
+        var dummyPath = GetDummyProjectPath();
+        var (bridge, client, serverTask, cs, ss) = await CreateMcpPairAsync(dummyPath, toolMode: McpToolMode.Grouped);
+        try
+        {
+            // Method from another group
+            var crossGroup = await client.CallToolAsync(
+                LspToolTable.GroupReadName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "textDocument_rename",
+                    ["params"] = new Dictionary<string, object?>(),
+                });
+            Assert.True(crossGroup.IsError);
+            var crossErr = JObject.Parse(GetTextContent(crossGroup));
+            Assert.Equal(-32602, crossErr["code"]?.Value<int>());
+            Assert.Contains("lsp_read", crossErr["message"]?.Value<string>());
+
+            // Unknown method
+            var unknown = await client.CallToolAsync(
+                LspToolTable.GroupCommandName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "no_such_method",
+                    ["params"] = new Dictionary<string, object?>(),
+                });
+            Assert.True(unknown.IsError);
+            var unknownErr = JObject.Parse(GetTextContent(unknown));
+            Assert.Equal(-32602, unknownErr["code"]?.Value<int>());
+
+            // Missing method
+            var missingMethod = await client.CallToolAsync(
+                LspToolTable.GroupReadName,
+                new Dictionary<string, object?>());
+            Assert.True(missingMethod.IsError);
+            var missingErr = JObject.Parse(GetTextContent(missingMethod));
+            Assert.Equal(-32602, missingErr["code"]?.Value<int>());
+            Assert.Contains("method", missingErr["message"]?.Value<string>());
+
+            // Non-object params
+            var badParams = await client.CallToolAsync(
+                LspToolTable.GroupReadName,
+                new Dictionary<string, object?>
+                {
+                    ["method"] = "textDocument_hover",
+                    ["params"] = "not_an_object",
+                });
+            Assert.True(badParams.IsError);
+            var badParamsErr = JObject.Parse(GetTextContent(badParams));
+            Assert.Equal(-32602, badParamsErr["code"]?.Value<int>());
+            Assert.Contains("params", badParamsErr["message"]?.Value<string>());
+        }
+        finally
+        {
+            await DisposeMcpPairAsync(bridge, client, serverTask, cs, ss);
+        }
+    }
+
+    [Fact]
+    public async Task FullMode_RejectsGroupedToolNames()
+    {
+        var dummyPath = GetDummyProjectPath();
+        var (bridge, client, serverTask, cs, ss) = await CreateMcpPairAsync(dummyPath, toolMode: McpToolMode.Full);
+        try
+        {
+            foreach (var groupedName in new[] { LspToolTable.GroupReadName, LspToolTable.GroupEditName, LspToolTable.GroupCommandName })
+            {
+                var ex = await Assert.ThrowsAnyAsync<Exception>(async () =>
+                    await client.CallToolAsync(
+                        groupedName,
+                        new Dictionary<string, object?>
+                        {
+                            ["method"] = "lsp_reset",
+                        }));
+                Assert.Contains(groupedName, ex.Message);
+            }
+        }
+        finally
+        {
+            await DisposeMcpPairAsync(bridge, client, serverTask, cs, ss);
         }
     }
 

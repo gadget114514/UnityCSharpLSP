@@ -20,7 +20,7 @@ McpBridge  ─ tools/list, tools/call を LSP リクエストに変換
 LspJsonRpcSession (既存・無改造)  → Handlers → UnityWorkspaceManager / AssetServer daemon
 ```
 
-- 起動: `UnityCSharpLSP.Server --mcp [--workspace <path>]`（既存 exe にモードを追加。別 exe は作らない）。
+- 起動: `UnityCSharpLSP.Server --mcp [--workspace <path>] [--mcp-tool-mode <full|grouped>]`（既存 exe にモードを追加。別 exe は作らない）。
 - in-process 接続は `tests/UnityCSharpLSP.Protocol.Tests/LspSessionTests.cs` の `CreateSessionPair()` と同じ方式（`FullDuplexStream.CreatePair()` + `HeaderDelimitedMessageHandler`）。
 - MCP 側の実装は公式 C# SDK (`ModelContextProtocol` NuGet) の stdio トランスポートを使う。ツールは属性ではなく、起動時にツール表から動的登録する（§4 の表がそのままコードのデータになる）。
 - stdout は MCP 専用。ログは従来どおり stderr。
@@ -94,6 +94,33 @@ LspJsonRpcSession (既存・無改造)  → Handlers → UnityWorkspaceManager /
 ### 4.5 編集の適用について
 
 素直さを優先し、**`WorkspaceEdit` を適用するツールは作らない**（エージェントが自分のファイル編集ツールで適用する）。ただしリネームはアセット YAML を含み手作業適用がつらいので、要望次第で後続フェーズで `workspace_applyEdit`（ブリッジ独自、`WorkspaceEdit` を受けてディスクへ書き込み → 同期）を追加する。
+
+### 4.6 グループモード（トークン節約）
+
+`--mcp --mcp-tool-mode grouped` を指定すると、`tools/list` は次の **3 ツールだけ**を返します（既定の `full` は従来どおり全 40 ツール）。40 件分の説明・スキーマが初期化時のコンテキストを圧迫する問題への対策です。`--print-config --mcp --mcp-tool-mode grouped` を実行すると、`args` に `"--mcp-tool-mode", "grouped"` が含まれます。
+
+| ツール | 担当するメソッド | `readOnlyHint` |
+| :--- | :--- | :---: |
+| `lsp_read` | §4.1 の読み取り系 26 種 + `unity_guid_definition` / `unity_guid_references` + `lsp_diagnostics_cached`（計 29 種） | `true` |
+| `lsp_edit` | §4.2 の編集提案系 8 種（`textDocument_rename`, `textDocument_codeAction`, `codeAction_resolve`, `textDocument_formatting`, `textDocument_rangeFormatting`, `workspace_willRenameFiles`, `workspace_willCreateFiles`, `workspace_willDeleteFiles`） | `false` |
+| `lsp_command` | `workspace_executeCommand` / `workspace_didChangeConfiguration` / `lsp_reset`（計 3 種） | `false` |
+
+呼び出し形式は共通で `{ "method": "<MCP ツール名>", "params": <そのメソッドの params オブジェクト> }` です。`method` の取り得る値は各ツールの `inputSchema.properties.method.enum` に列挙されており、40 メソッドが重複なく 3 グループに分かれます。`params` は省略可（省略時は `{}`）。存在しない `method`、別グループの `method`、またはオブジェクト以外の `params` を渡した場合は、ツールエラー（`isError: true`、`{"code":-32602,"message":"..."}`）を返します。
+
+```jsonc
+// 定義ジャンプ（lsp_read）
+{ "method": "textDocument_definition", "params": {
+    "textDocument": { "uri": "Assets/Scripts/PlayerController.cs" },
+    "position": { "line": 7, "character": 35 } } }
+
+// どのプレハブ/シーンがスクリプトを使っているか（lsp_read）
+{ "method": "unity_guid_references", "params": { "asset": "Assets/Scripts/PlayerController.cs" } }
+
+// ワークスペース再読込（lsp_command）
+{ "method": "lsp_reset" }
+```
+
+内部では従来のツール表へ委譲しているため、LSP への変換・ドキュメント同期・URI 正規化・タイムアウト・結果形式の挙動は `full` モードと同一です。`initialize` の `ServerInstructions` もグループモード用の短い案内に切り替わります（`full` モードでは `lsp_read` 等のグループツール名は公開されず拒否されます）。
 
 ## 5. スキーマ
 

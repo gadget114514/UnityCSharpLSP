@@ -17,10 +17,26 @@ namespace UnityCSharpLSP.Mcp;
 /// </summary>
 public sealed class McpBridgeServer : IAsyncDisposable
 {
+    private const string FullInstructions =
+        "UnityCSharpLSP MCP bridge exposing LSP capabilities directly. " +
+        "All positions are 0-based (UTF-16). Document URIs accept file:/// URIs, absolute paths, or workspace-relative paths. " +
+        "To find which scenes, prefabs or assets use a script or asset (e.g. before renaming or deleting a MonoBehaviour), " +
+        "call unity_guid_references with {\"asset\":\"Assets/Scripts/Player.cs\"} instead of grepping .meta GUIDs; " +
+        "to find what a 'guid: ...' in YAML points to, call unity_guid_definition.";
+
+    private const string GroupedInstructions =
+        "Call lsp_read, lsp_edit, or lsp_command with {method, params}. The method enum on each tool lists what it accepts; " +
+        "params is that method's LSP params object. Positions are 0-based (UTF-16). " +
+        "textDocument.uri accepts file:/// URIs, absolute paths, or workspace-relative paths. " +
+        "Edit tools return edits only without modifying files; apply them yourself, then call lsp_command with method lsp_reset. " +
+        "Use lsp_read with unity_guid_references ({\"asset\":\"...\"}) to find scene/prefab/asset usages of a script or asset, " +
+        "and unity_guid_definition ({\"guid\":\"...\"}) to resolve a YAML GUID.";
+
     private readonly LspLoopbackClient _lspClient;
     private readonly DocumentSyncTracker _syncTracker;
     private readonly TimeSpan _callTimeout;
     private readonly string _workspaceRoot;
+    private readonly McpToolMode _toolMode;
     private readonly object _initGate = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private Task? _lspInitTask;
@@ -29,10 +45,12 @@ public sealed class McpBridgeServer : IAsyncDisposable
     public McpBridgeServer(
         string workspaceRoot,
         TimeSpan? callTimeout = null,
-        TextWriter? logWriter = null)
+        TextWriter? logWriter = null,
+        McpToolMode toolMode = McpToolMode.Full)
     {
         _workspaceRoot = Path.GetFullPath(workspaceRoot);
         _callTimeout = callTimeout ?? TimeSpan.FromSeconds(120);
+        _toolMode = toolMode;
         _lspClient = new LspLoopbackClient(logWriter);
         _syncTracker = new DocumentSyncTracker(_lspClient, _workspaceRoot);
     }
@@ -104,9 +122,10 @@ public sealed class McpBridgeServer : IAsyncDisposable
         string workspaceRoot,
         JToken? initialSettings = null,
         TimeSpan? callTimeout = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        McpToolMode toolMode = McpToolMode.Full)
     {
-        await using var bridge = new McpBridgeServer(workspaceRoot, callTimeout);
+        await using var bridge = new McpBridgeServer(workspaceRoot, callTimeout, toolMode: toolMode);
 
         // Do not block the MCP handshake on workspace loading: clients expect initialize /
         // tools/list to answer immediately. Tool calls wait for LSP initialization instead.
@@ -123,7 +142,7 @@ public sealed class McpBridgeServer : IAsyncDisposable
     /// </summary>
     public McpServerOptions CreateServerOptions()
     {
-        var version = typeof(McpBridgeServer).Assembly.GetName().Version?.ToString() ?? "0.5.1";
+        var version = typeof(McpBridgeServer).Assembly.GetName().Version?.ToString() ?? "0.5.2";
         var options = new McpServerOptions
         {
             ServerInfo = new Implementation
@@ -135,16 +154,16 @@ public sealed class McpBridgeServer : IAsyncDisposable
             {
                 Tools = new ToolsCapability { ListChanged = false },
             },
-            ServerInstructions =
-                "UnityCSharpLSP MCP bridge exposing LSP capabilities directly. " +
-                "All positions are 0-based (UTF-16). Document URIs accept file:/// URIs, absolute paths, or workspace-relative paths. " +
-                "To find which scenes, prefabs or assets use a script or asset (e.g. before renaming or deleting a MonoBehaviour), " +
-                "call unity_guid_references with {\"asset\":\"Assets/Scripts/Player.cs\"} instead of grepping .meta GUIDs; " +
-                "to find what a 'guid: ...' in YAML points to, call unity_guid_definition.",
+            ServerInstructions = _toolMode == McpToolMode.Grouped
+                ? GroupedInstructions
+                : FullInstructions,
         };
 
         options.ToolCollection ??= new McpServerPrimitiveCollection<McpServerTool>();
-        foreach (var def in LspToolTable.All)
+        var tools = _toolMode == McpToolMode.Grouped
+            ? LspToolTable.GroupedAll
+            : LspToolTable.All;
+        foreach (var def in tools)
         {
             options.ToolCollection.Add(new LspBridgeTool(def, this));
         }
@@ -167,6 +186,12 @@ public sealed class McpBridgeServer : IAsyncDisposable
     {
         try
         {
+            if (def.Kind == McpBridgeToolKind.Grouped &&
+                !TryResolveGroupedCall(def, arguments, out def, out arguments, out var resolveError))
+            {
+                return CreateErrorResult(-32602, resolveError);
+            }
+
             var paramsObj = ConvertArgumentsToJObject(arguments);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -249,6 +274,55 @@ public sealed class McpBridgeServer : IAsyncDisposable
         {
             return CreateErrorResult(-32603, ex.Message);
         }
+    }
+
+    private static bool TryResolveGroupedCall(
+        LspToolDefinition groupTool,
+        IDictionary<string, JsonElement>? arguments,
+        out LspToolDefinition resolvedTool,
+        out IDictionary<string, JsonElement>? resolvedArguments,
+        out string error)
+    {
+        resolvedTool = groupTool;
+        resolvedArguments = null;
+        error = string.Empty;
+
+        if (arguments is null ||
+            !arguments.TryGetValue("method", out var methodEl) ||
+            methodEl.ValueKind != JsonValueKind.String)
+        {
+            error = "Invalid params: 'method' is required.";
+            return false;
+        }
+
+        var method = methodEl.GetString()!;
+        var inner = LspToolTable.FindTool(method);
+        if (inner is null || inner.Kind == McpBridgeToolKind.Grouped || LspToolTable.GroupOf(inner) != LspToolTable.GroupOf(groupTool))
+        {
+            error = $"Invalid method '{method}' for {groupTool.Name}.";
+            return false;
+        }
+
+        if (arguments.TryGetValue("params", out var paramsEl) &&
+            paramsEl.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            if (paramsEl.ValueKind != JsonValueKind.Object)
+            {
+                error = "Invalid params: 'params' must be an object.";
+                return false;
+            }
+
+            var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var prop in paramsEl.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value;
+            }
+
+            resolvedArguments = dict;
+        }
+
+        resolvedTool = inner;
+        return true;
     }
 
     private static JObject ConvertArgumentsToJObject(IDictionary<string, JsonElement>? arguments)
